@@ -10,3 +10,5 @@ pub(crate) mod startup_text_system;
 pub(crate) mod pinch;
 #[cfg(feature = "wayland")]
 pub(crate) mod wayland_scroll;
+#[cfg(feature = "wayland")]
+pub(crate) mod early_wayland;

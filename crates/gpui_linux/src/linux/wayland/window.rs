@@ -288,6 +288,7 @@ impl WaylandSurfaceState {
             });
 
         Ok(WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
+            early_present: crate::fast::early_wayland::EarlyPresent::default(),
             xdg_surface,
             toplevel,
             decoration,
@@ -297,8 +298,9 @@ impl WaylandSurfaceState {
 }
 
 pub struct WaylandXdgSurfaceState {
-    xdg_surface: xdg_surface::XdgSurface,
-    toplevel: xdg_toplevel::XdgToplevel,
+    pub(crate) early_present: crate::fast::early_wayland::EarlyPresent,
+    pub(crate) xdg_surface: xdg_surface::XdgSurface,
+    pub(crate) toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
 }
@@ -370,8 +372,8 @@ fn build_popup_positioner(
 impl WaylandSurfaceState {
     fn ack_configure(&self, serial: u32) {
         match self {
-            WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
-                xdg_surface.ack_configure(serial);
+            WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, early_present, .. }) => {
+                early_present.ack_configure(xdg_surface, serial);
             }
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
                 layer_surface.ack_configure(serial);
@@ -510,6 +512,7 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
+                ..
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
                 if let Some(dialog) = dialog {
@@ -549,7 +552,7 @@ impl WaylandWindowState {
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
-        surface_state: WaylandSurfaceState,
+        mut surface_state: WaylandSurfaceState,
         appearance: WindowAppearance,
         viewport: Option<wp_viewport::WpViewport>,
         client: WaylandClientStatePtr,
@@ -559,6 +562,7 @@ impl WaylandWindowState {
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
+        crate::fast::early_wayland::present(&surface, &mut surface_state, &globals, &options);
         let renderer = {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
