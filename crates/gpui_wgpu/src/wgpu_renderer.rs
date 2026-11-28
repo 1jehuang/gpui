@@ -180,11 +180,11 @@ enum InstanceData {
 }
 
 /// GPU resources that must be dropped together during device recovery.
-struct WgpuResources {
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
+pub(crate) struct WgpuResources {
+    pub(crate) device: Arc<wgpu::Device>,
+    pub(crate) queue: Arc<wgpu::Queue>,
     surface: wgpu::Surface<'static>,
-    pipelines: WgpuPipelines,
+    pub(crate) pipelines: crate::fast::early_present::Pipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     globals_buffer: wgpu::Buffer,
@@ -233,12 +233,12 @@ pub struct WgpuRenderer {
     failed_frame_count: u32,
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     surface_configured: bool,
-    needs_redraw: bool,
+    pub(crate) needs_redraw: bool,
     bindings: fast_bindings::FrameBindings,
 }
 
 impl WgpuRenderer {
-    fn resources(&self) -> &WgpuResources {
+    pub(crate) fn resources(&self) -> &WgpuResources {
         self.resources
             .as_ref()
             .expect("GPU resources not available")
@@ -269,42 +269,9 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            // Fall back to the display handle already provided via InstanceDescriptor::display.
-            raw_display_handle: None,
-            raw_window_handle: window_handle.as_raw(),
-        };
-
-        // Use the existing context's instance if available, otherwise create a new one.
-        // The surface must be created with the same instance that will be used for
-        // adapter selection, otherwise wgpu will panic.
-        let instance = gpu_context
-            .borrow()
-            .as_ref()
-            .map(|ctx| ctx.instance.clone())
-            .unwrap_or_else(|| WgpuContext::instance(Box::new(window.clone())));
-
-        // Safety: The caller guarantees that the window handle is valid for the
-        // lifetime of this renderer. In practice, the RawWindow struct is created
-        // from the native window handles and the surface is dropped before the window.
-        let surface = unsafe {
-            instance
-                .create_surface_unsafe(target)
-                .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?
-        };
-
+        let surface = crate::fast::startup::prepare_surface(&gpu_context, window, compositor_gpu)?;
         let mut ctx_ref = gpu_context.borrow_mut();
-        let context = match ctx_ref.as_mut() {
-            Some(context) => {
-                context.check_compatible_with_surface(&surface)?;
-                context
-            }
-            None => ctx_ref.insert(WgpuContext::new(instance, &surface, compositor_gpu)?),
-        };
+        let context = ctx_ref.as_mut().expect("validated graphics context");
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
 
@@ -430,7 +397,7 @@ impl WgpuRenderer {
         };
         // Configure the surface immediately. The adapter selection process already validated
         // that this adapter can successfully configure this surface.
-        surface.configure(&context.device, &surface_config);
+        crate::fast::startup::configure_surface(&surface, &context.device, &surface_config);
 
         let queue = Arc::clone(&context.queue);
         let rendering_params = RenderingParameters::new(&context.adapter, surface_format);
@@ -791,8 +758,8 @@ impl WgpuRenderer {
         path_sample_count: u32,
         dual_source_blending: bool,
         uses_webgl_instance_data: bool,
-    ) -> WgpuPipelines {
-        crate::fast::pipelines::create_pipelines(device, layouts, surface_format, alpha_mode, path_sample_count, dual_source_blending, uses_webgl_instance_data)
+    ) -> crate::fast::early_present::Pipelines {
+        crate::fast::early_present::Pipelines::new(device, layouts, surface_format, alpha_mode, path_sample_count, dual_source_blending, uses_webgl_instance_data)
     }
 
     fn create_path_intermediate(
@@ -1066,6 +1033,8 @@ impl WgpuRenderer {
             }
         };
 
+        let Some(frame) = crate::fast::early_present::prepare_frame(self, frame) else { return true; };
+
         // Now that we know the surface is healthy, ensure intermediate textures exist
         self.ensure_intermediate_textures();
 
@@ -1127,6 +1096,7 @@ impl WgpuRenderer {
         }
 
         frame.present();
+        crate::fast::early_present::scene_presented(self);
         true
     }
 

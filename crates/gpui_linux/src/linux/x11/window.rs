@@ -746,6 +746,7 @@ impl X11WindowState {
                 ),
             )?;
 
+            crate::fast::early_x11::present(xcb.as_ref(), x_window, params.show, &params.kind, params.app_id.as_deref())?;
             xcb_flush(xcb);
 
             let mut renderer = {

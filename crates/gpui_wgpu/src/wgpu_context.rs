@@ -88,6 +88,7 @@ impl WgpuContext {
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
     ) -> anyhow::Result<Self> {
+        let _phase = crate::fast::startup::Phase::start("adapter_device_selection");
         let device_id_filter = match std::env::var("ZED_DEVICE_ID") {
             Ok(val) => parse_pci_id(&val)
                 .context("Failed to parse device ID from `ZED_DEVICE_ID` environment variable")
@@ -236,6 +237,7 @@ impl WgpuContext {
     async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
+        let _phase = crate::fast::startup::Phase::start("create_device");
         let dual_source_blending = adapter
             .features()
             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
@@ -288,13 +290,7 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Box<dyn wgpu::wgt::WgpuHasDisplayHandle>) -> wgpu::Instance {
-        wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: crate::fast::android_backends::native_backends(),
-            flags: crate::fast::instance_flags::native_instance_flags(),
-            backend_options: wgpu::BackendOptions::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            display: Some(display),
-        })
+        crate::fast::startup::instance(display, crate::fast::android_backends::native_backends())
     }
 
     pub fn check_compatible_with_surface(&self, surface: &wgpu::Surface<'_>) -> anyhow::Result<()> {
@@ -484,7 +480,7 @@ impl WgpuContext {
             view_formats: vec![],
         };
 
-        surface.configure(&device, &test_config);
+        crate::fast::startup::configure_test_surface(surface, &device, &test_config);
 
         let error = error_scope.pop().await;
         if let Some(e) = error {
