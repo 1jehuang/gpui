@@ -1,7 +1,8 @@
 //! Bounded native pipeline construction. Descriptors are copied from the upstream renderer.
-//! Serial construction remains the default until integration measurements justify
-//! enabling parallelism. Set GPUI_PIPELINE_WORKERS=4 to opt in and
-//! GPUI_PIPELINE_TIMING=1 for phase timings. Worker overrides are capped at four
+//! Linux/Vulkan defaults to up to four workers after same-binary Intel startup
+//! measurements (10 interleaved pairs: 287 ms serial versus 213 ms parallel).
+//! Other backends retain serial construction. GPUI_PIPELINE_WORKERS=1 opts out;
+//! GPUI_PIPELINE_TIMING=1 enables phase timings. Overrides are capped at four
 //! and available parallelism. Web targets always use the original serial order.
 
 use crate::wgpu_renderer::{
@@ -20,17 +21,26 @@ fn bounded_workers(available: usize, requested: usize) -> usize {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn worker_count() -> usize {
+fn default_workers(backend: wgpu::Backend) -> usize {
+    if cfg!(target_os = "linux") && backend == wgpu::Backend::Vulkan {
+        4
+    } else {
+        1
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn worker_count(backend: wgpu::Backend) -> usize {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let requested = std::env::var("GPUI_PIPELINE_WORKERS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(1);
+        .unwrap_or_else(|| default_workers(backend));
     bounded_workers(available, requested)
 }
 
 #[cfg(target_family = "wasm")]
-fn worker_count() -> usize {
+fn worker_count(_backend: wgpu::Backend) -> usize {
     1
 }
 
@@ -402,7 +412,7 @@ pub(crate) fn create_pipelines(
         &poly_sprites,
         &surfaces,
     ];
-    let workers = worker_count();
+    let workers = worker_count(device.adapter_info().backend);
     let [
         quads,
         shadows,

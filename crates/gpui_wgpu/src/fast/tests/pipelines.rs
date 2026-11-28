@@ -1,8 +1,24 @@
-use crate::fast::pipelines::{Job, bounded_workers, run_jobs};
+use crate::fast::pipelines::{Job, bounded_workers, default_workers, run_jobs};
 use std::sync::{
     Barrier, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+
+#[test]
+fn default_parallelism_is_limited_to_linux_vulkan() {
+    assert_eq!(
+        default_workers(wgpu::Backend::Vulkan),
+        if cfg!(target_os = "linux") { 4 } else { 1 }
+    );
+    for backend in [
+        wgpu::Backend::Gl,
+        wgpu::Backend::Metal,
+        wgpu::Backend::Dx12,
+        wgpu::Backend::BrowserWebGpu,
+    ] {
+        assert_eq!(default_workers(backend), 1);
+    }
+}
 
 #[test]
 fn worker_limit_respects_available_parallelism_and_override() {
