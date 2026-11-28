@@ -29,17 +29,16 @@ impl Drop for Phase {
     }
 }
 
-fn vulkan_first(
-    linux: bool,
-    value: Option<&str>,
-    explicit_device: bool,
-    compositor_hint: bool,
-) -> bool {
-    // Upstream ranks requested/compositor adapters across *all* backends.
-    // A successful Vulkan attempt alone cannot prove no GL adapter outranks it.
-    // Keep that exact policy whenever selection hints exist, even malformed
-    // environment values, whose diagnostics remain owned by WgpuContext.
-    linux && value == Some("1") && !explicit_device && !compositor_hint
+fn vulkan_first(linux: bool, value: Option<&str>, explicit_device: bool) -> bool {
+    // Explicit selection retains the complete cross-backend preference policy.
+    // Compositor hints are checked against the selected Vulkan adapter below.
+    linux && value == Some("1") && !explicit_device
+}
+
+fn matches_compositor(vendor: u32, device: u32, hint: Option<(u32, u32)>) -> bool {
+    hint.is_none_or(|(expected_vendor, expected_device)| {
+        device != 0 && vendor == expected_vendor && device == expected_device
+    })
 }
 
 fn attempt_with_fallback<T>(
@@ -126,7 +125,6 @@ where
         cfg!(target_os = "linux"),
         std::env::var("GPUI_VULKAN_FIRST").ok().as_deref(),
         std::env::var_os("ZED_DEVICE_ID").is_some(),
-        hint.is_some(),
     );
     let (context, surface) = attempt_with_fallback(
         enabled,
@@ -136,6 +134,15 @@ where
             // Avoid selecting software Vulkan ahead of working hardware GL.
             // The original fallback still allows software when necessary.
             let context = crate::WgpuContext::new_rejecting_software(instance, &surface, hint)?;
+            let info = context.adapter.get_info();
+            anyhow::ensure!(
+                matches_compositor(
+                    info.vendor,
+                    info.device,
+                    hint.map(|hint| (hint.vendor_id, hint.device_id))
+                ),
+                "Vulkan adapter does not match compositor GPU; preserve cross-backend selection"
+            );
             Ok((context, surface))
         },
         || {

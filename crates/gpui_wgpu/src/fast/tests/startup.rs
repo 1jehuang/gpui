@@ -1,30 +1,27 @@
-use super::{attempt_with_fallback, vulkan_first};
+use super::{attempt_with_fallback, matches_compositor, vulkan_first};
 use std::cell::Cell;
 
 #[test]
 fn native_fast_path_requires_explicit_linux_opt_in() {
-    assert!(vulkan_first(true, Some("1"), false, false));
-    assert!(!vulkan_first(false, Some("1"), false, false));
+    assert!(vulkan_first(true, Some("1"), false));
+    assert!(!vulkan_first(false, Some("1"), false));
     for value in [None, Some(""), Some("0"), Some("true")] {
-        assert!(!vulkan_first(true, value, false, false));
+        assert!(!vulkan_first(true, value, false));
     }
 }
 
 #[test]
-fn selection_hints_preserve_original_cross_backend_ranking() {
-    for (explicit_device, compositor_hint) in [(true, false), (false, true), (true, true)] {
-        let enabled = vulkan_first(true, Some("1"), explicit_device, compositor_hint);
-        assert!(!enabled);
-        assert_eq!(
-            attempt_with_fallback(
-                enabled,
-                || panic!("selection hints must not use Vulkan-only ranking"),
-                || Ok("original ranking"),
-            )
-            .unwrap(),
-            "original ranking",
-        );
-    }
+fn explicit_selection_preserves_original_cross_backend_ranking() {
+    assert!(!vulkan_first(true, Some("1"), true));
+}
+
+#[test]
+fn compositor_hint_must_match_known_vulkan_device() {
+    assert!(matches_compositor(0x8086, 123, None));
+    assert!(matches_compositor(0x8086, 123, Some((0x8086, 123))));
+    assert!(!matches_compositor(0x8086, 124, Some((0x8086, 123))));
+    assert!(!matches_compositor(0x1002, 123, Some((0x8086, 123))));
+    assert!(!matches_compositor(0x8086, 0, Some((0x8086, 0))));
 }
 
 #[test]
