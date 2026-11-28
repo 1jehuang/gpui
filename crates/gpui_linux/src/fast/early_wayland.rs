@@ -1,9 +1,9 @@
 //! Same-surface, same-thread Wayland bootstrap before WGPU initialization.
 //!
 //! The normal queue cannot be dispatched here: open_window holds the client
-//! RefCell borrow and the window is not registered yet. Temporary backend taps
+//! RefCell borrow and the window is not registered yet. Constructor-installed taps
 //! observe configure events while forwarding every event into that queue. A
-//! connection-only roundtrip reads events without running application callbacks.
+//! bounded socket read observes events without running application callbacks.
 //! Replay later initializes the normal frame loop, but must not ack consumed
 //! configure serials a second time.
 use std::{
@@ -11,8 +11,9 @@ use std::{
     cell::RefCell,
     fs::File,
     io::Write,
-    os::fd::{AsFd, FromRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use gpui::{WindowKind, WindowParams};
@@ -25,7 +26,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
     protocol::{wl_buffer, wl_shm, wl_surface},
 };
-use wayland_protocols::xdg::shell::client::xdg_surface;
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::linux::wayland::{Globals, WaylandClientStatePtr, window::WaylandSurfaceState};
 
@@ -33,6 +34,7 @@ use crate::linux::wayland::{Globals, WaylandClientStatePtr, window::WaylandSurfa
 pub(crate) struct EarlyPresent {
     consumed_serials: RefCell<Vec<u32>>,
     buffer: Option<wl_buffer::WlBuffer>,
+    configure: Option<Arc<Mutex<Configure>>>,
 }
 
 impl EarlyPresent {
@@ -90,10 +92,14 @@ struct Configure {
     size: (i32, i32),
     serials: Vec<u32>,
     closed: bool,
+    finished: bool,
 }
 
 impl Configure {
     fn observe(&mut self, toplevel: bool, opcode: u16, args: &[Argument<ObjectId, OwnedFd>]) {
+        if self.finished {
+            return;
+        }
         match (toplevel, opcode, args) {
             (true, 0, [Argument::Int(width), Argument::Int(height), ..]) => {
                 self.pending_size = (*width, *height);
@@ -135,46 +141,133 @@ impl ObjectData for ConfigureTap {
     }
 }
 
-struct RestoreData {
-    backend: Backend,
-    id: ObjectId,
-    original: Arc<dyn ObjectData>,
-}
-
-impl RestoreData {
-    fn install(
-        backend: &Backend,
-        id: ObjectId,
-        configure: &Arc<Mutex<Configure>>,
-        toplevel: bool,
-    ) -> anyhow::Result<Self> {
-        let original = backend.get_data(id.clone())?;
-        backend.set_data(
-            id.clone(),
-            Arc::new(ConfigureTap {
-                original: original.clone(),
-                configure: configure.clone(),
-                toplevel,
-            }),
-        )?;
-        Ok(Self {
-            backend: backend.clone(),
-            id,
-            original,
-        })
+// Install data during object construction. In particular, never use backend
+// set_data: the 0.3.17 system backend takes the same mutex twice in that API.
+// The forwarding wrapper stays attached for the role's lifetime and becomes
+// inert when FinishCapture drops on either success or fallback.
+pub(crate) fn create_toplevel(
+    surface: &wl_surface::WlSurface,
+    globals: &Globals,
+    params: &WindowParams,
+) -> anyhow::Result<(
+    xdg_surface::XdgSurface,
+    xdg_toplevel::XdgToplevel,
+    EarlyPresent,
+)> {
+    if !enabled(
+        params.show,
+        &params.kind,
+        params.app_id.is_some(),
+        std::env::var_os("GPUI_EARLY_PRESENT").as_deref() == Some(std::ffi::OsStr::new("1")),
+    ) {
+        let xdg = globals
+            .wm_base
+            .get_xdg_surface(surface, &globals.qh, surface.id());
+        let toplevel = xdg.get_toplevel(&globals.qh, surface.id());
+        return Ok((xdg, toplevel, EarlyPresent::default()));
     }
+    let configure = Arc::new(Mutex::new(Configure::default()));
+    let xdg: xdg_surface::XdgSurface = globals.wm_base.send_constructor(
+        xdg_wm_base::Request::GetXdgSurface {
+            surface: surface.clone(),
+        },
+        Arc::new(ConfigureTap {
+            original: globals
+                .qh
+                .make_data::<xdg_surface::XdgSurface, _>(surface.id()),
+            configure: configure.clone(),
+            toplevel: false,
+        }),
+    )?;
+    let toplevel = xdg.send_constructor(
+        xdg_surface::Request::GetToplevel {},
+        Arc::new(ConfigureTap {
+            original: globals
+                .qh
+                .make_data::<xdg_toplevel::XdgToplevel, _>(surface.id()),
+            configure: configure.clone(),
+            toplevel: true,
+        }),
+    )?;
+    let mut early = EarlyPresent::default();
+    early.configure = Some(configure);
+    Ok((xdg, toplevel, early))
 }
 
-impl Drop for RestoreData {
+struct FinishCapture(Arc<Mutex<Configure>>);
+impl Drop for FinishCapture {
     fn drop(&mut self) {
-        let _ = self
-            .backend
-            .set_data(self.id.clone(), self.original.clone());
+        let mut configure = self.0.lock();
+        configure.finished = true;
+        configure.serials.clear();
     }
 }
 
 fn enabled(show: bool, kind: &WindowKind, has_app_id: bool, opt_in: bool) -> bool {
     opt_in && show && *kind == WindowKind::Normal && has_app_id
+}
+
+fn trace(phase: &str) {
+    if std::env::var_os("GPUI_PIPELINE_TIMING").is_some() {
+        eprintln!("gpui_early_present phase={phase}");
+    }
+}
+
+fn wait_for_configure(
+    connection: &Connection,
+    configure: &Mutex<Configure>,
+    budget: Duration,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + budget;
+    connection.flush()?;
+    loop {
+        {
+            let state = configure.lock();
+            if !state.serials.is_empty() || state.closed {
+                return Ok(());
+            }
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        let Some(guard) = connection.prepare_read() else {
+            trace("wayland_shm_dispatch_pending");
+            connection.backend().dispatch_inner_queue()?;
+            continue;
+        };
+        let mut fd = libc::pollfd {
+            fd: connection.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        trace("wayland_shm_poll");
+        // SAFETY: fd points to one initialized pollfd for the duration of poll.
+        let ready = unsafe {
+            libc::poll(
+                &mut fd,
+                1,
+                remaining.as_millis().max(1).min(i32::MAX as u128) as i32,
+            )
+        };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if ready == 0 {
+            return Ok(());
+        }
+        trace("wayland_shm_read_ready");
+        match guard.read() {
+            Ok(_) => {}
+            Err(wayland_backend::client::WaylandError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        trace("wayland_shm_read_finished");
+    }
 }
 
 // A solid color does not benefit from allocating scale^2 identical pixels.
@@ -235,7 +328,9 @@ pub(crate) fn present(
     ) {
         return;
     }
+    trace("wayland_shm_enter");
     if let Err(error) = try_present(surface, role, globals, params) {
+        trace("wayland_shm_fallback_error");
         log::debug!("Skipping native Wayland bootstrap: {error:#}");
     }
 }
@@ -249,17 +344,20 @@ fn try_present(
     let WaylandSurfaceState::Xdg(xdg) = role else {
         return Ok(());
     };
+    let Some(configure) = xdg.early_present.configure.take() else {
+        return Ok(());
+    };
+    let _finish_capture = FinishCapture(configure.clone());
     // Allocate the fd before committing anything, so unsupported systems take
     // the original path without requesting an early configure.
     let mut file = backing_file()?;
+    trace("wayland_shm_memfd_ready");
     let backend = surface
         .backend()
         .upgrade()
         .ok_or_else(|| anyhow::anyhow!("Wayland disconnected"))?;
     let connection = Connection::from_backend(backend.clone());
-    let configure = Arc::new(Mutex::new(Configure::default()));
-    let surface_tap = RestoreData::install(&backend, xdg.xdg_surface.id(), &configure, false)?;
-    let toplevel_tap = RestoreData::install(&backend, xdg.toplevel.id(), &configure, true)?;
+    trace("wayland_shm_taps_ready");
     if let Some(app_id) = &params.app_id {
         xdg.toplevel.set_app_id(app_id.clone());
     }
@@ -268,9 +366,9 @@ fn try_present(
     }
     // xdg-shell requires an initial bufferless commit followed by configure/ack.
     surface.commit();
-    connection.roundtrip()?;
-    drop(toplevel_tap);
-    drop(surface_tap);
+    trace("wayland_shm_bufferless_committed");
+    wait_for_configure(&connection, &configure, Duration::from_millis(12))?;
+    trace("wayland_shm_wait_finished");
     let configure = configure.lock();
     let Some(serial) = configure
         .serials
@@ -278,8 +376,9 @@ fn try_present(
         .copied()
         .filter(|_| !configure.closed)
     else {
-        // A compositor may defer configure beyond sync. Do not wait indefinitely
-        // for it: leave the queued events and ordinary initialization untouched.
+        // A compositor may defer configure past our small time budget. Leave
+        // queued events and ordinary initialization untouched.
+        trace("wayland_shm_fallback_no_configure");
         return Ok(());
     };
     let Some((width, height, stride, bytes)) = buffer_layout(
@@ -291,6 +390,7 @@ fn try_present(
     ) else {
         return Ok(());
     };
+    trace("wayland_shm_configured");
     let pixels = vec![0xff111318u32; bytes as usize / 4];
     file.write_all(bytemuck::cast_slice(&pixels))?;
     let pool = globals

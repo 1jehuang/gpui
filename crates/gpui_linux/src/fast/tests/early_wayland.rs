@@ -4,6 +4,75 @@ use std::{cell::RefCell, io::Write};
 use wayland_backend::protocol::Argument;
 
 #[test]
+fn stalled_compositor_does_not_block_bootstrap() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let connection = wayland_client::Connection::from_socket(socket).unwrap();
+    let start = Instant::now();
+    super::wait_for_configure(
+        &connection,
+        &parking_lot::Mutex::new(Configure::default()),
+        Duration::from_millis(2),
+    )
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // The timeout must cancel its read preparation, so ordinary dispatch can resume.
+    assert!(connection.prepare_read().is_some());
+}
+
+#[test]
+fn backend_tap_observes_and_forwards_without_dispatching_application() {
+    use std::{os::unix::net::UnixStream, sync::Arc, time::Duration};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, protocol::wl_callback};
+    struct State(Vec<u32>);
+    impl Dispatch<wl_callback::WlCallback, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { callback_data } = event {
+                state.0.push(callback_data);
+            }
+        }
+    }
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let connection = Connection::from_socket(socket).unwrap();
+    let mut queue = connection.new_event_queue::<State>();
+    let configure = Arc::new(parking_lot::Mutex::new(Configure::default()));
+    let callback: wl_callback::WlCallback = connection
+        .display()
+        .send_constructor(
+            wayland_client::protocol::wl_display::Request::Sync {},
+            Arc::new(super::ConfigureTap {
+                original: queue.handle().make_data::<wl_callback::WlCallback, _>(()),
+                configure: configure.clone(),
+                toplevel: false,
+            }),
+        )
+        .unwrap();
+    // wl_callback.done and xdg_surface.configure both encode opcode 0 + uint.
+    // This exercises the real backend tap/queue forwarding with a socket peer,
+    // without creating any native surface or running a compositor.
+    for value in [callback.id().protocol_id(), 12u32 << 16, 1234] {
+        peer.write_all(&value.to_ne_bytes()).unwrap();
+    }
+    super::wait_for_configure(&connection, &configure, Duration::from_millis(20)).unwrap();
+    assert_eq!(configure.lock().serials, [1234]);
+    drop(super::FinishCapture(configure.clone()));
+    assert!(configure.lock().finished);
+    let mut state = State(Vec::new());
+    queue.dispatch_pending(&mut state).unwrap();
+    assert_eq!(state.0, [1234]);
+}
+
+#[test]
 fn bootstrap_requires_explicit_visible_normal_window() {
     assert!(enabled(true, &WindowKind::Normal, true, true));
     assert!(!enabled(false, &WindowKind::Normal, true, true));
@@ -63,6 +132,7 @@ fn replay_suppresses_only_consumed_serials_once() {
     let early = EarlyPresent {
         consumed_serials: RefCell::new(vec![u32::MAX, 0]),
         buffer: None,
+        configure: None,
     };
     assert!(!early.should_ack(u32::MAX));
     assert!(!early.should_ack(0));

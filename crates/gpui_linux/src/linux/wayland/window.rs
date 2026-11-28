@@ -248,11 +248,7 @@ impl WaylandSurfaceState {
         }
 
         // All other WindowKinds result in a regular xdg surface
-        let xdg_surface = globals
-            .wm_base
-            .get_xdg_surface(&surface, &globals.qh, surface.id());
-
-        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+        let (xdg_surface, toplevel, early_present) = crate::fast::early_wayland::create_toplevel(surface, globals, params)?;
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
@@ -288,7 +284,7 @@ impl WaylandSurfaceState {
             });
 
         Ok(WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
-            early_present: crate::fast::early_wayland::EarlyPresent::default(),
+            early_present,
             xdg_surface,
             toplevel,
             decoration,
