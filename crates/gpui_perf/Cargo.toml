@@ -18,6 +18,10 @@ name = "gpui_perf"
 path = "src/main.rs"
 
 [[example]]
+name = "bounds_tree"
+required-features = ["fast"]
+
+[[example]]
 name = "views_frames"
 required-features = ["fast"]
 
@@ -31,6 +35,9 @@ fast = ["dep:gpui_fast", "dep:gpui_platform_fast", "dep:gpui_wgpu"]
 # `cargo run -p gpui_perf --release --features upstream`, or with
 # `--no-default-features` too, to skip building this repository's GPUI.
 upstream = ["dep:gpui_pre", "dep:gpui_pre_platform"]
+
+[dev-dependencies]
+rand.workspace = true
 
 [dependencies]
 # Named `gpui_fast` and `gpui_platform_fast` so that either GPUI can be named

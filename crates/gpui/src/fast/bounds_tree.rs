@@ -356,8 +356,9 @@ where
         for level in (0..self.insert_path.len()).rev() {
             let node_idx = self.insert_path[level];
             let node = &mut self.nodes[node_idx];
+            let old_max = node.max_order;
             node.bounds = node.bounds.union(&bounds);
-            node.max_order = cmp::max(node.max_order, order);
+            node.max_order = cmp::max(old_max, order);
 
             if let Some(child_idx) = pending.take() {
                 let NodeKind::Internal { children } = &mut node.kind else {
@@ -365,11 +366,38 @@ where
                 };
                 if children.len() < MAX_CHILDREN {
                     children.push(child_idx);
+                    if child_idx == new_leaf_idx {
+                        // The old last child still has old_max. No scan of
+                        // sibling nodes is needed for an ordinary leaf append.
+                        if order < old_max {
+                            let last = children.len() - 1;
+                            children.indices.swap(last - 1, last);
+                        }
+                    } else {
+                        // A split can move the previous maximum to either half.
+                        self.place_max_last(node_idx);
+                    }
                 } else {
+                    // split/set_children already restore the max-last invariant.
                     pending = Some(self.split(node_idx, child_idx));
                 }
+            } else if order > old_max {
+                // Only the child on the insertion path can have raised the
+                // maximum. Find its index, without loading every sibling node.
+                let updated_child = self.insert_path[level + 1];
+                let NodeKind::Internal { children } = &mut node.kind else {
+                    unreachable!("Should only traverse internal nodes");
+                };
+                let last = children.len() - 1;
+                if children.indices[last] != updated_child {
+                    let pos = children
+                        .as_slice()
+                        .iter()
+                        .position(|&idx| idx == updated_child)
+                        .expect("insertion path child belongs to parent");
+                    children.indices.swap(pos, last);
+                }
             }
-            self.place_max_last(node_idx);
         }
 
         if let Some(sibling_idx) = pending {
@@ -517,6 +545,14 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/bounds_tree_differential.rs"]
+mod differential_tests;
+
+#[cfg(test)]
+#[path = "tests/bounds_tree.rs"]
+mod insertion_tests;
 
 #[cfg(test)]
 mod tests {
