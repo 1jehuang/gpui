@@ -61,7 +61,11 @@ mod style;
 mod styled;
 mod subscription;
 mod svg_renderer;
+#[cfg(test)]
+#[allow(dead_code)]
 mod tab_stop;
+#[path = "fast/tab_stop.rs"]
+mod lazy_tab_stop;
 mod taffy;
 #[cfg(any(test, feature = "test-api"))]
 pub mod test;
@@ -171,7 +175,7 @@ pub use style::*;
 pub use styled::*;
 pub use subscription::*;
 pub use svg_renderer::*;
-pub(crate) use tab_stop::*;
+pub(crate) use lazy_tab_stop::TabStopMap;
 use taffy::TaffyLayoutEngine;
 pub use taffy::{AvailableSpace, LayoutId};
 #[cfg(any(test, feature = "test-api"))]
