@@ -78,7 +78,7 @@ impl Window {
             dilation,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        let raster_bounds = self.cached_glyph_bounds(&params)?;
         if !raster_bounds.is_zero() {
             let tile = self
                 .sprite_atlas
@@ -166,5 +166,34 @@ impl LineGlyphPainter {
             rendering,
             self.snapped_content_mask,
         )
+    }
+}
+
+/// Direct-mapped front for the shared text system's immutable metrics. Only
+/// the slot selection is approximate; a hit requires full parameter equality.
+#[derive(Default)]
+pub(crate) struct RecentGlyphBounds(Vec<Option<(RenderGlyphParams, Bounds<crate::DevicePixels>)>>);
+
+impl RecentGlyphBounds {
+    pub(crate) fn get(
+        &mut self,
+        params: &RenderGlyphParams,
+        miss: impl FnOnce() -> Result<Bounds<crate::DevicePixels>>,
+    ) -> Result<Bounds<crate::DevicePixels>> {
+        const CAPACITY: usize = 512;
+        if self.0.is_empty() {
+            self.0.resize_with(CAPACITY, || None);
+        }
+        let index = params.glyph_id.0 as usize;
+        let index = index.wrapping_add(101 * params.subpixel_variant.x as usize) % CAPACITY;
+        let slot = &mut self.0[index];
+        if let Some((key, bounds)) = slot
+            && key == params
+        {
+            return Ok(*bounds);
+        }
+        let bounds = miss()?;
+        *slot = Some((params.clone(), bounds));
+        Ok(bounds)
     }
 }

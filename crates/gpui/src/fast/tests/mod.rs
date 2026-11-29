@@ -11,3 +11,4 @@ mod retained;
 mod retained_bench;
 mod support;
 mod test_wrapper;
+mod glyphs;

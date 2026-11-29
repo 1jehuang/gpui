@@ -1149,6 +1149,7 @@ pub struct Window {
     is_minimizable: bool,
     pub(crate) sprite_atlas: Arc<dyn PlatformAtlas>,
     text_system: Arc<WindowTextSystem>,
+    recent_glyph_bounds: crate::fast::glyphs::RecentGlyphBounds,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -2023,6 +2024,7 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             text_system,
+            recent_glyph_bounds: Default::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -4643,7 +4645,7 @@ impl Window {
             dilation,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        let raster_bounds = self.cached_glyph_bounds(&params)?;
         if !raster_bounds.is_zero() {
             let tile = self
                 .sprite_atlas
@@ -4702,6 +4704,14 @@ impl Window {
         mode == TextRenderingMode::Subpixel
     }
 
+    pub(crate) fn cached_glyph_bounds(
+        &mut self,
+        params: &RenderGlyphParams,
+    ) -> Result<Bounds<DevicePixels>> {
+        self.recent_glyph_bounds
+            .get(params, || self.text_system.raster_bounds(params))
+    }
+
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
     ///
     /// The y component of the origin is the baseline of the glyph.
@@ -4733,7 +4743,7 @@ impl Window {
             dilation: 0,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        let raster_bounds = self.cached_glyph_bounds(&params)?;
         if !raster_bounds.is_zero() {
             let tile = self
                 .sprite_atlas
