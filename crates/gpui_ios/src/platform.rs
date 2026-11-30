@@ -31,9 +31,15 @@ thread_local! {
     static LAUNCH: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static LIFECYCLE: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>> = RefCell::new(None);
     static WINDOWS: RefCell<Vec<id>> = RefCell::new(Vec::new());
+    static ACTIVE_SCENE: RefCell<id> = RefCell::new(nil);
     static OPEN_URLS: RefCell<Option<Box<dyn FnMut(Vec<String>)>>> = RefCell::new(None);
     /// URLs delivered before the app registered `on_open_urls` (cold launch).
     static PENDING_URLS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+}
+
+/// Active `UIWindowScene` captured from `scene:willConnectToSession:options:`.
+pub(crate) fn active_window_scene() -> id {
+    ACTIVE_SCENE.with(|s| *s.borrow())
 }
 
 /// Hands opened URLs (custom scheme, universal links) to the app, or queues
@@ -151,14 +157,211 @@ fn delegate_class() -> &'static Class {
             sel!(application:didReceiveRemoteNotification:fetchCompletionHandler:),
             rn::did_receive as extern "C" fn(&Object, Sel, id, id, id),
         );
+        decl.add_method(
+            sel!(application:configurationForConnectingSceneSession:options:),
+            scene_configuration as extern "C" fn(&Object, Sel, id, id, id) -> id,
+        );
         decl.register() as *const Class as usize
     });
     unsafe { &*(ptr as *const Class) }
 }
 
-extern "C" fn did_finish(_: &Object, _: Sel, _app: id, _opts: id) -> BOOL {
+fn scene_delegate_class() -> &'static Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| unsafe {
+        let mut decl = ClassDecl::new("GPUISceneDelegate", class!(UIResponder))
+            .expect("scene delegate");
+        decl.add_ivar::<id>("gpuiWindow");
+        decl.add_method(
+            sel!(window),
+            get_scene_window as extern "C" fn(&Object, Sel) -> id,
+        );
+        decl.add_method(
+            sel!(setWindow:),
+            set_scene_window as extern "C" fn(&mut Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(scene:willConnectToSession:options:),
+            scene_will_connect as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        let phase = scene_lifecycle as extern "C" fn(&Object, Sel, id);
+        decl.add_method(sel!(sceneDidBecomeActive:), phase);
+        decl.add_method(sel!(sceneWillResignActive:), phase);
+        decl.add_method(sel!(sceneDidEnterBackground:), phase);
+        decl.add_method(
+            sel!(scene:openURLContexts:),
+            scene_open_url_contexts as extern "C" fn(&Object, Sel, id, id),
+        );
+        decl.add_method(
+            sel!(scene:continueUserActivity:),
+            scene_continue_activity as extern "C" fn(&Object, Sel, id, id),
+        );
+        decl.add_method(
+            sel!(windowScene:performActionForShortcutItem:completionHandler:),
+            shortcut_item as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        decl.register() as *const Class as usize
+    });
+    unsafe { &*(ptr as *const Class) }
+}
+
+fn has_scene_manifest() -> bool {
+    unsafe {
+        let bundle: id = msg_send![class!(NSBundle), mainBundle];
+        let manifest: id = msg_send![
+            bundle,
+            objectForInfoDictionaryKey: ns_string("UIApplicationSceneManifest")
+        ];
+        !manifest.is_null()
+    }
+}
+
+extern "C" fn scene_configuration(_: &Object, _: Sel, _app: id, session: id, _opts: id) -> id {
+    unsafe {
+        let role: id = msg_send![session, role];
+        let config: id = msg_send![
+            class!(UISceneConfiguration),
+            configurationWithName: ns_string("Default Configuration")
+            sessionRole: role
+        ];
+        let _: () = msg_send![config, setDelegateClass: scene_delegate_class()];
+        config
+    }
+}
+
+extern "C" fn get_scene_window(this: &Object, _: Sel) -> id {
+    unsafe { *this.get_ivar::<id>("gpuiWindow") }
+}
+
+extern "C" fn set_scene_window(this: &mut Object, _: Sel, window: id) {
+    unsafe {
+        let prev: id = *this.get_ivar::<id>("gpuiWindow");
+        if prev != window {
+            if !window.is_null() {
+                let _: id = msg_send![window, retain];
+            }
+            if !prev.is_null() {
+                let _: () = msg_send![prev, release];
+            }
+            this.set_ivar::<id>("gpuiWindow", window);
+        }
+    }
+}
+
+unsafe fn deliver_url_contexts(contexts: id) {
+    if contexts.is_null() {
+        return;
+    }
+    unsafe {
+        let all: id = msg_send![contexts, allObjects];
+        let count: usize = msg_send![all, count];
+        let mut urls = Vec::with_capacity(count);
+        for i in 0..count {
+            let ctx: id = msg_send![all, objectAtIndex: i];
+            let url: id = msg_send![ctx, URL];
+            if !url.is_null() {
+                let s: id = msg_send![url, absoluteString];
+                if !s.is_null() {
+                    urls.push(crate::to_str(s).to_string());
+                }
+            }
+        }
+        if !urls.is_empty() {
+            deliver_urls(urls);
+        }
+    }
+}
+
+unsafe fn deliver_user_activity(activity: id) -> bool {
+    if activity.is_null() {
+        return false;
+    }
+    unsafe {
+        let info: id = msg_send![activity, userInfo];
+        let mut url: id = if info.is_null() {
+            nil
+        } else {
+            msg_send![info, objectForKey: ns_string("url")]
+        };
+        if url.is_null() {
+            let web: id = msg_send![activity, webpageURL];
+            if !web.is_null() {
+                url = msg_send![web, absoluteString];
+            }
+        }
+        if url.is_null() {
+            let kind: id = msg_send![activity, activityType];
+            log::info!(
+                "ios continueUserActivity without url: {}",
+                crate::to_str(kind)
+            );
+            return false;
+        }
+        deliver_urls(vec![crate::to_str(url).to_string()]);
+        true
+    }
+}
+
+extern "C" fn scene_will_connect(_: &Object, _: Sel, scene: id, _session: id, options: id) {
+    unsafe {
+        let is_window_scene: BOOL = msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+        if is_window_scene == YES {
+            ACTIVE_SCENE.with(|s| *s.borrow_mut() = scene);
+        }
+        if !options.is_null() {
+            let url_contexts: id = msg_send![options, URLContexts];
+            deliver_url_contexts(url_contexts);
+            let activities: id = msg_send![options, userActivities];
+            if !activities.is_null() {
+                let all: id = msg_send![activities, allObjects];
+                let count: usize = msg_send![all, count];
+                for i in 0..count {
+                    let activity: id = msg_send![all, objectAtIndex: i];
+                    deliver_user_activity(activity);
+                }
+            }
+            let item: id = msg_send![options, shortcutItem];
+            if !item.is_null() {
+                let kind: id = msg_send![item, type];
+                deliver_urls(vec![crate::to_str(kind).to_string()]);
+            }
+        }
+    }
     if let Some(launch) = LAUNCH.with(|l| l.borrow_mut().take()) {
         launch();
+    }
+    log::info!("ios scene_will_connect returned");
+}
+
+extern "C" fn scene_open_url_contexts(_: &Object, _: Sel, _scene: id, contexts: id) {
+    unsafe { deliver_url_contexts(contexts) };
+}
+
+extern "C" fn scene_continue_activity(_: &Object, _: Sel, _scene: id, activity: id) {
+    unsafe {
+        deliver_user_activity(activity);
+    }
+}
+
+extern "C" fn scene_lifecycle(_: &Object, sel: Sel, _scene: id) {
+    let phase = match sel.name() {
+        "sceneDidBecomeActive:" => AppLifecyclePhase::Active,
+        "sceneWillResignActive:" => AppLifecyclePhase::Inactive,
+        _ => AppLifecyclePhase::Background,
+    };
+    log::info!("ios scene lifecycle {}", sel.name());
+    LIFECYCLE.with(|cb| {
+        if let Some(cb) = cb.borrow_mut().as_mut() {
+            cb(phase);
+        }
+    });
+}
+
+extern "C" fn did_finish(_: &Object, _: Sel, _app: id, _opts: id) -> BOOL {
+    if !has_scene_manifest() {
+        if let Some(launch) = LAUNCH.with(|l| l.borrow_mut().take()) {
+            launch();
+        }
     }
     log::info!("ios did_finish returned");
     #[cfg(debug_assertions)]
@@ -249,6 +452,7 @@ impl Platform for IosPlatform {
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         LAUNCH.with(|l| *l.borrow_mut() = Some(on_finish_launching));
         unsafe {
+            let _ = scene_delegate_class();
             let name: id = msg_send![delegate_class(), description];
             UIApplicationMain(0, std::ptr::null_mut(), nil, name);
         }

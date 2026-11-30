@@ -210,9 +210,20 @@ impl IosWindow {
 
             let controller: id = msg_send![controller_class(), new];
             let _: () = msg_send![controller, setView: view];
+            let scene = crate::platform::active_window_scene();
             let window: id = msg_send![class!(UIWindow), alloc];
-            let window: id = msg_send![window, initWithFrame: frame];
+            let window: id = if !scene.is_null() {
+                msg_send![window, initWithWindowScene: scene]
+            } else {
+                msg_send![window, initWithFrame: frame]
+            };
             let _: () = msg_send![window, setRootViewController: controller];
+            if !scene.is_null() {
+                let scene_delegate: id = msg_send![scene, delegate];
+                if !scene_delegate.is_null() {
+                    let _: () = msg_send![scene_delegate, setWindow: window];
+                }
+            }
             let _: () = msg_send![window, makeKeyAndVisible];
             crate::platform::retain_window(window);
 
