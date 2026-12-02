@@ -173,10 +173,14 @@ fn scene_delegate_class() -> &'static Class {
             .expect("scene delegate");
         // UIKit asserts in -[UIScene initWithSession:connectionOptions:] that the
         // delegate class conforms to UISceneDelegate.
-        for name in ["UIWindowSceneDelegate", "UISceneDelegate"] {
-            if let Some(p) = objc::runtime::Protocol::get(name) {
-                decl.add_protocol(p);
-            }
+        // Only add UIWindowSceneDelegate (it inherits UISceneDelegate). Adding both
+        // makes class_addProtocol return NO for the second, and objc's
+        // `add_protocol` asserts on that, panicking before UIApplicationMain.
+        match objc::runtime::Protocol::get("UIWindowSceneDelegate")
+            .or_else(|| objc::runtime::Protocol::get("UISceneDelegate"))
+        {
+            Some(p) => decl.add_protocol(p),
+            None => log::error!("ios: UISceneDelegate protocol not found"),
         }
         decl.add_ivar::<id>("gpuiWindow");
         decl.add_method(
