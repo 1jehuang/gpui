@@ -171,6 +171,13 @@ fn scene_delegate_class() -> &'static Class {
     let ptr = *CLASS.get_or_init(|| unsafe {
         let mut decl = ClassDecl::new("GPUISceneDelegate", class!(UIResponder))
             .expect("scene delegate");
+        // UIKit asserts in -[UIScene initWithSession:connectionOptions:] that the
+        // delegate class conforms to UISceneDelegate.
+        for name in ["UIWindowSceneDelegate", "UISceneDelegate"] {
+            if let Some(p) = objc::runtime::Protocol::get(name) {
+                decl.add_protocol(p);
+            }
+        }
         decl.add_ivar::<id>("gpuiWindow");
         decl.add_method(
             sel!(window),
