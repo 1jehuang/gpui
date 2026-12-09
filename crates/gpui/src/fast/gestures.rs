@@ -528,7 +528,7 @@ enum TouchGestureState {
     /// movement flows out as scroll events.
     Panning {
         touch: ActiveTouch,
-        axis: Axis,
+        axis: Option<Axis>,
     },
     LongPressing(ActiveTouch),
     TouchDragging(ActiveTouch),
@@ -596,7 +596,6 @@ struct Momentum {
     position: Point<Pixels>,
     /// Unit vector of the release velocity.
     direction: Point<f32>,
-    axis: Axis,
     /// Release speed in pixels per second.
     speed: f32,
     started_at: Instant,
@@ -636,9 +635,9 @@ impl TouchGestureRecognizer {
                         Point::default(),
                         TouchPhase::Ended,
                     )));
-                    Some(momentum.axis)
+                    true
                 } else {
-                    None
+                    false
                 };
                 match mem::replace(&mut self.state, TouchGestureState::Idle) {
                     TouchGestureState::Pending { touch, .. } if touch.id != event.id => {
@@ -677,7 +676,7 @@ impl TouchGestureRecognizer {
                         last_movement: Point::default(),
                         velocity_tracker,
                     };
-                    if let Some(axis) = caught_fling {
+                    if caught_fling {
                         // A touch that catches a fling is a drag from the
                         // first pixel: waiting out the slop would freeze the
                         // content mid-scroll and then jump. It can also never
@@ -688,7 +687,7 @@ impl TouchGestureRecognizer {
                             Point::default(),
                             TouchPhase::Started,
                         )));
-                        self.state = TouchGestureState::Panning { touch, axis };
+                        self.state = TouchGestureState::Panning { touch, axis: None };
                     } else {
                         self.state = TouchGestureState::Pending {
                             touch,
@@ -746,7 +745,10 @@ impl TouchGestureRecognizer {
                             delta,
                             TouchPhase::Started,
                         )));
-                        self.state = TouchGestureState::Panning { touch, axis };
+                        self.state = TouchGestureState::Panning {
+                            touch,
+                            axis: Some(axis),
+                        };
                     } else {
                         self.state = TouchGestureState::Pending {
                             touch,
@@ -758,6 +760,13 @@ impl TouchGestureRecognizer {
                 }
                 TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
                     let mut raw_delta = event.position - touch.last_position;
+                    // Catching a fling skips slop, not axis selection. Wait for
+                    // actual movement before locking this new finger's direction.
+                    if axis.is_none() && raw_delta.is_zero() {
+                        self.state = TouchGestureState::Panning { touch, axis };
+                        return recognized;
+                    }
+                    let axis = axis.unwrap_or_else(|| dominant_axis(raw_delta));
                     lock_delta_to_axis(&mut raw_delta, axis);
                     if raw_delta != Point::default() {
                         touch.last_movement = raw_delta;
@@ -785,7 +794,10 @@ impl TouchGestureRecognizer {
                         delta,
                         TouchPhase::Moved,
                     )));
-                    self.state = TouchGestureState::Panning { touch, axis };
+                    self.state = TouchGestureState::Panning {
+                        touch,
+                        axis: Some(axis),
+                    };
                 }
                 TouchGestureState::LongPressing(mut touch) if touch.id == event.id => {
                     touch.last_position = event.position;
@@ -851,6 +863,8 @@ impl TouchGestureRecognizer {
                     });
                 }
                 TouchGestureState::Panning { touch, axis } if touch.id == event.id => {
+                    let axis = axis
+                        .unwrap_or_else(|| dominant_axis(event.position - touch.start_position));
                     // The release deliberately contributes no velocity
                     // sample: it usually repeats the last movement's position
                     // with a later timestamp, which would dilute the
@@ -902,7 +916,6 @@ impl TouchGestureRecognizer {
                             self.momentum = Some(Momentum {
                                 position: touch.start_position,
                                 direction,
-                                axis,
                                 speed,
                                 started_at: now,
                                 duration,
@@ -1864,6 +1877,15 @@ mod tests {
         assert!(closing.delta.pixel_delta(px(16.)).is_zero());
         assert_eq!(opening.touch_phase, TouchPhase::Started);
         assert!(opening.delta.pixel_delta(px(16.)).is_zero());
+        // The new touch can pan across the interrupted fling's axis.
+        let moved = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Moved, 103., 200.),
+            now + Duration::from_millis(216),
+        );
+        let [RecognizedTouchGesture::Scroll(step)] = moved.as_slice() else {
+            panic!("expected a scroll step, got {moved:?}");
+        };
+        assert_eq!(step.delta.pixel_delta(px(16.)), point(px(3.), px(0.)));
     }
 
     #[test]
