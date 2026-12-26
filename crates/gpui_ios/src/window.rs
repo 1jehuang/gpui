@@ -46,6 +46,8 @@ struct Callbacks {
 pub(crate) struct WindowState {
     view: id,
     renderer: RefCell<MetalRenderer>,
+    had_subviews: Cell<bool>,
+    presents_with_transaction: Cell<bool>,
     size: Cell<Size<Pixels>>,
     scale: Cell<f32>,
     safe_area: Cell<Edges<Pixels>>,
@@ -192,6 +194,8 @@ impl IosWindow {
             let state = Rc::new(WindowState {
                 view,
                 renderer: RefCell::new(renderer),
+                had_subviews: Cell::new(false),
+                presents_with_transaction: Cell::new(false),
                 size: Cell::new(size(px(frame.size.width as f32), px(frame.size.height as f32))),
                 scale: Cell::new(scale as f32),
                 safe_area: Cell::new(Edges::default()),
@@ -701,7 +705,20 @@ impl PlatformWindow for IosWindow {
         if n < 3 || n % 600 == 0 {
             log::info!("ios draw #{n}: size {:?} scale {}", self.state.size.get(), self.state.scale.get());
         }
-        self.state.renderer.borrow_mut().draw(scene);
+        // Metal is a sublayer, so only UIKit children count as overlays.
+        let has_subviews = unsafe {
+            let subviews: id = msg_send![self.state.view, subviews];
+            let count: usize = msg_send![subviews, count];
+            count != 0
+        };
+        // The last removal also needs to commit alongside the Metal frame.
+        let had_subviews = self.state.had_subviews.replace(has_subviews);
+        let sync = has_subviews || had_subviews;
+        let mut renderer = self.state.renderer.borrow_mut();
+        if self.state.presents_with_transaction.replace(sync) != sync {
+            renderer.set_presents_with_transaction(sync);
+        }
+        renderer.draw(scene);
     }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.state.renderer.borrow().sprite_atlas().clone()
